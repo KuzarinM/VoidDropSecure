@@ -1,0 +1,69 @@
+name: Build and Deploy drop-app
+
+on:
+  push:
+    tags:
+      - 'v*'   # если теги будут без буквы v (например, 1.0.0), замени на '*'
+
+env:
+  K8S_NAMESPACE: "file-managment"
+  K8S_DEPLOYMENT: "secret-drop-v1"
+  K8S_CONTAINER: "container-5msbx7"
+
+  # 2. Путь к Dockerfile (если он в подпапке проекта, например ./src/DropApp/Dockerfile — укажи его здесь,
+  #    при этом контекст сборки всё равно останется в корне решения '.')
+  DOCKERFILE_PATH: "./SecretDrop/Dockerfile"
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare lowercase image name
+        run: |
+          IMAGE_REPO=$(echo "git.mcrt.space/${{ gitea.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "IMAGE_REPO=$IMAGE_REPO" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx (remote BuildKit)
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver: remote
+          endpoint: ${{ env.BUILDKIT_HOST }}
+
+      - name: Login to Gitea Container Registry
+        run: |
+          echo "::add-mask::$REGISTRY_TOKEN"
+          echo "$REGISTRY_TOKEN" | docker login git.mcrt.space -u "$REGISTRY_USER" --password-stdin
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          # Контекст строго в корне репозитория (рядом с .sln), а сам Dockerfile берём из DOCKERFILE_PATH
+          context: .
+          file: ${{ env.DOCKERFILE_PATH }}
+          push: true
+          tags: |
+            ${{ env.IMAGE_REPO }}:${{ gitea.ref_name }}
+            ${{ env.IMAGE_REPO }}:latest
+
+      - name: Ensure kubectl v1.22.12
+        run: |
+          if ! command -v kubectl >/dev/null 2>&1; then
+            curl -fsSL https://dl.k8s.io/release/v1.22.12/bin/linux/amd64/kubectl -o /usr/local/bin/kubectl
+            chmod +x /usr/local/bin/kubectl
+          fi
+
+      - name: Update Deployment image and wait for rollout
+        run: |
+          IMAGE="${IMAGE_REPO}:${{ gitea.ref_name }}"
+          echo "Updating $K8S_NAMESPACE/$K8S_DEPLOYMENT ($K8S_CONTAINER) -> $IMAGE"
+
+          kubectl set image deployment/"$K8S_DEPLOYMENT" \
+            "$K8S_CONTAINER"="$IMAGE" \
+            -n "$K8S_NAMESPACE"
+
+          kubectl rollout status deployment/"$K8S_DEPLOYMENT" \
+            -n "$K8S_NAMESPACE" \
+            --timeout=180s
