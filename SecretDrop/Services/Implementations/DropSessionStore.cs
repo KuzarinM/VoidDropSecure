@@ -1,9 +1,12 @@
-﻿using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Caching.Memory;
 using SecretDrop.Models;
 using SecretDrop.Services.Interfaces;
 
 namespace SecretDrop.Services.Implementations
 {
+    /// <summary>
+    /// In-memory хранилище сессий "Drop" на базе <see cref="IMemoryCache"/>.
+    /// </summary>
     public class DropSessionStore : IDropSessionStore
     {
         private readonly IMemoryCache _cache;
@@ -11,8 +14,13 @@ namespace SecretDrop.Services.Implementations
         // Сессия живет 10 минут. Если User A ушел - сессия умирает.
         private readonly TimeSpan _ttl = TimeSpan.FromMinutes(10);
 
+        /// <summary>
+        /// Внедряет кэш памяти для хранения сессий.
+        /// </summary>
         public DropSessionStore(IMemoryCache cache) => _cache = cache;
 
+        /// <inheritdoc />
+        /// <remarks>Формирует уникальный ID (12 символов) и сохраняет сессию с TTL.</remarks>
         public string CreateSession(string publicKeyJson)
         {
             var id = Guid.NewGuid().ToString("N")[..12]; // Короткий ID
@@ -25,12 +33,15 @@ namespace SecretDrop.Services.Implementations
             return id;
         }
 
+        /// <inheritdoc />
         public DropSessionData? GetSession(string id)
         {
             _cache.TryGetValue(id, out DropSessionData? session);
             return session;
         }
 
+        /// <inheritdoc />
+        /// <remarks>Продлевает время жизни сессии до 5 минут, чтобы пользователь успел забрать файл.</remarks>
         public void CompleteSession(string id, string fileId, string encryptedKey, string metaJson)
         {
             if (_cache.TryGetValue(id, out DropSessionData? session) && session != null)

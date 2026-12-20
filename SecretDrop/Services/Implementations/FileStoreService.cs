@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Options;
 using SecretDrop.Configurations;
 using SecretDrop.Models;
 using SecretDrop.Services.Interfaces;
@@ -6,20 +6,41 @@ using System.Text.Json;
 
 namespace SecretDrop.Services.Implementations
 {
+    /// <summary>
+    /// Реализация <see cref="ISecretFileStore"/>: файловое хранилище секретов,
+    /// где метаданные секрета сохраняются в <c>{id}.json</c> (описание)
+    /// и <c>{id}.dat</c> (данные) с последующей очисткой.
+    /// </summary>
     public class FileStoreService : ISecretFileStore
     {
+        /// <summary>
+        /// Путь к папке хранения.
+        /// </summary>
         private readonly string _storagePath;
+        /// <summary>
+        /// Блокировка на время записи/чтения JSON-файлов.
+        /// </summary>
         private readonly object _ioLock = new(); // Простой лок для синхронизации записи JSON
 
+        /// <summary>
+        /// Принимает настройки и создаёт папку хранения, если её нет.
+        /// </summary>
         public FileStoreService(IOptions<AppOptions> options)
         {
             _storagePath = options.Value.StoragePath;
             if (!Directory.Exists(_storagePath)) Directory.CreateDirectory(_storagePath);
         }
 
+        /// <summary>
+        /// Путь к файлу метаданных секрета.
+        /// </summary>
         private string GetMetaPath(string id) => Path.Combine(_storagePath, id + ".json");
+        /// <summary>
+        /// Путь к файлу данных секрета.
+        /// </summary>
         private string GetDataPath(string id) => Path.Combine(_storagePath, id + ".dat");
 
+        /// <inheritdoc />
         public string InitUpload(string metadataJson, int ttlMinutes, int downloadLimit, string? pwdSalt, string? wrappedKey)
         {
             var id = Guid.NewGuid().ToString("N");
@@ -45,6 +66,7 @@ namespace SecretDrop.Services.Implementations
             return id;
         }
 
+        /// <inheritdoc />
         public async Task AppendDataAsync(string id, Stream dataStream)
         {
             var path = GetDataPath(id);
@@ -56,6 +78,7 @@ namespace SecretDrop.Services.Implementations
             await dataStream.CopyToAsync(fs);
         }
 
+        /// <inheritdoc />
         public SecretMetadata? GetMeta(string id)
         {
             var metaPath = GetMetaPath(id);
@@ -80,6 +103,7 @@ namespace SecretDrop.Services.Implementations
             }
         }
 
+        /// <inheritdoc />
         public FileStream? GetFileStream(string id)
         {
             var metaPath = GetMetaPath(id);
@@ -132,6 +156,7 @@ namespace SecretDrop.Services.Implementations
             }
         }
 
+        /// <inheritdoc />
         public int DeleteExpired()
         {
             int count = 0;

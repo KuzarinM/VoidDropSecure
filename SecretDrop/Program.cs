@@ -6,17 +6,17 @@ using SecretDrop.Workers;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// 1. Загружаем конфиг
-// (Автоматически подтянет appsettings.json и ENV переменные)
+// 1. Р—Р°РіСЂСѓР¶Р°РµРј РєРѕРЅС„РёРі
+// (РђРІС‚РѕРјР°С‚РёС‡РµСЃРєРё РїРѕРґС‚СЏРЅРµС‚ appsettings.json Рё ENV РїРµСЂРµРјРµРЅРЅС‹Рµ)
 builder.Services.Configure<AppOptions>(
     builder.Configuration.GetSection(AppOptions.Section));
 
-// Получаем конфиг прямо сейчас, чтобы настроить Kestrel
+// РџРѕР»СѓС‡Р°РµРј РєРѕРЅС„РёРі РїСЂСЏРјРѕ СЃРµР№С‡Р°СЃ, С‡С‚РѕР±С‹ РЅР°СЃС‚СЂРѕРёС‚СЊ Kestrel
 var appOptions = builder.Configuration
     .GetSection(AppOptions.Section)
     .Get<AppOptions>() ?? new AppOptions();
 
-// 2. Настраиваем лимиты Kestrel из конфига
+// 2. РќР°СЃС‚СЂР°РёРІР°РµРј Р»РёРјРёС‚С‹ Kestrel РёР· РєРѕРЅС„РёРіР°
 builder.WebHost.ConfigureKestrel(options =>
 {
     options.Limits.MaxRequestBodySize = appOptions.MaxUploadSizeBytes;
@@ -28,7 +28,7 @@ builder.Services.Configure<FormOptions>(x =>
     x.MultipartBodyLengthLimit = appOptions.MaxUploadSizeBytes;
 });
 
-// 3. Регистрация сервисов
+// 3. Р РµРіРёСЃС‚СЂР°С†РёСЏ СЃРµСЂРІРёСЃРѕРІ
 builder.Services.AddRazorPages();
 builder.Services.AddSingleton<ISecretFileStore, FileStoreService>();
 builder.Services.AddHostedService<FileCleanupWorker>();
@@ -39,8 +39,8 @@ builder.Services.AddMemoryCache();
 
 builder.Services.Configure<RouteOptions>(options =>
 {
-    options.LowercaseUrls = true; // Превращает /View/AbC в /view/abc
-    options.LowercaseQueryStrings = false; // Query string (?a=B) лучше не трогать, там может быть Base64
+    options.LowercaseUrls = true; // РџСЂРµРІСЂР°С‰Р°РµС‚ /View/AbC РІ /view/abc
+    options.LowercaseQueryStrings = false; // Query string (?a=B) Р»СѓС‡С€Рµ РЅРµ С‚СЂРѕРіР°С‚СЊ, С‚Р°Рј РјРѕР¶РµС‚ Р±С‹С‚СЊ Base64
 });
 
 
