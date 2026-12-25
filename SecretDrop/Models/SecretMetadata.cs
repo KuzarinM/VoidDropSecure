@@ -39,5 +39,10 @@ namespace SecretDrop.Models
         /// Файловый ключ, зашифрованный паролем.
         /// </summary>
         public string? WrappedKey { get; set; }    // Файловый ключ, зашифрованный паролем
+
+        /// <summary>
+        /// Завершена ли загрузка всех чанков (до финализации файл нельзя скачать).
+        /// </summary>
+        public bool IsReady { get; set; } = true;
     }
 }

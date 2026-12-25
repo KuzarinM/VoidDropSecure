@@ -199,7 +199,7 @@
 <div id="app-data" data-captcha-enabled="@(Model.IsCaptchaEnabled ? "true" : "false")" data-captcha-site-key="@Model.PublickKey" hidden></div>
 
 @section Scripts {
-    <script src="~/js/crypto-utils.js"></script>
-    <script src="~/js/ui-utils.js"></script>
-    <script src="~/js/pages/index-page.js"></script>
+    <script src="~/js/crypto-utils.js" asp-append-version="true"></script>
+    <script src="~/js/ui-utils.js" asp-append-version="true"></script>
+    <script src="~/js/pages/index-page.js" asp-append-version="true"></script>
 }

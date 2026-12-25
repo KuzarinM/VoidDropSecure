@@ -5,6 +5,7 @@ using SecretDrop.Configurations;
 using SecretDrop.Models;
 using SecretDrop.Services.Implementations;
 using SecretDrop.Services.Interfaces;
+using System.Text.Json;
 
 namespace SecretDrop.Pages
 {
@@ -72,33 +73,33 @@ namespace SecretDrop.Pages
         }
 
         // 1. Creator создает сессию
-        /// <summary>
-        /// 1. Создатель: создаёт новую сессию "Drop" для публичного ключа получателя.
-        /// </summary>
-        /// <returns>JSON <c>{ id }</c> с идентификатором сессии или 400 при неверной CAPTCHA.</returns>
-        public async Task<IActionResult> OnPostCreateSession([FromBody] CreateSessionRequest req)
+        public async Task<IActionResult> OnPostCreateSession([FromBody] CreateSessionRequest? req)
         {
-            // Валидация капчи
+            if (req == null)
+                return BadRequest("Invalid request body.");
+
             if (!await _captchaService.VerifyToken(req.CaptchaToken ?? ""))
-            {
                 return BadRequest("Captcha validation failed.");
+
+            if (string.IsNullOrWhiteSpace(req.PublicKey) ||
+                req.PublicKey.Length > _appOptions.MaxPublicKeyLength ||
+                !IsJsonObject(req.PublicKey))
+            {
+                return BadRequest("Invalid public key.");
             }
 
-            // 2. Создание сессии (используем req.PublicKey вместо publicKey)
-            var id = _dropStore.CreateSession(req.PublicKey);
-            return new JsonResult(new { id });
+            var (id, creatorToken) = _dropStore.CreateSession(req.PublicKey);
+            return new JsonResult(new { id, creatorToken });
         }
 
-        // 2. Creator поллит статус
-        /// <summary>
-        /// 2. Создатель: опрос статуса сессии (завершился ли обмен файлом).
-        /// </summary>
-        /// <returns>202, если сессия ещё обрабатывается; JSON с <c>fileId</c> и <c>encryptedKey</c>, если завершена; 404, если сессии нет.</returns>
+        // 2. Creator поллит статус (требует заголовок X-Creator-Token)
         public IActionResult OnGetCheck(string id)
         {
-            var session = _dropStore.GetSession(id);
+            var creatorToken = Request.Headers["X-Creator-Token"].ToString();
+            var session = _dropStore.GetSessionForCreator(id, creatorToken);
             if (session == null) return NotFound();
-            if (!session.IsCompleted) return new StatusCodeResult(202); // 202 Accepted (Processing)
+
+            if (!session.IsCompleted) return new StatusCodeResult(StatusCodes.Status202Accepted);
 
             return new JsonResult(new
             {
@@ -107,18 +108,49 @@ namespace SecretDrop.Pages
             });
         }
 
-        // 3. Sender загружает файл (Init -> Chunk -> Complete)
-        // Init и Chunk используем стандартные из Index.cshtml (или дублируем логику), 
-        // но здесь нам нужен метод завершения "Сделки".
-
-        /// <summary>
-        /// 3. Отправитель: завершает сессию после загрузки файла (Init → Chunk → Complete).
-        /// Init и Chunk выполняются через Index.cshtml, а Complete привязан только к этой странице.
-        /// </summary>
-        public IActionResult OnPostCompleteSession([FromBody] CompleteRequest req)
+        // 3. Sender завершает сессию после загрузки и финализации файла
+        public IActionResult OnPostCompleteSession([FromBody] CompleteRequest? req)
         {
-            _dropStore.CompleteSession(req.SessionId, req.FileId, req.EncryptedKey, req.MetaJson);
-            return new OkResult();
+            if (req == null)
+                return BadRequest("Invalid request body.");
+
+            if (!Guid.TryParseExact(req.SessionId, "N", out _) ||
+                !Guid.TryParseExact(req.FileId, "N", out _))
+            {
+                return BadRequest("Invalid session or file id.");
+            }
+
+            if (string.IsNullOrWhiteSpace(req.EncryptedKey) || req.EncryptedKey.Length > 2048)
+                return BadRequest("Invalid encrypted key.");
+
+            if (req.MetaJson != null && req.MetaJson.Length > _appOptions.MaxMetaLength)
+                return BadRequest("Invalid metadata.");
+
+            // Проверяем, что файл реально существует, финализирован и не просрочен
+            if (_fileStore.GetMeta(req.FileId) == null)
+                return NotFound("File not found or not finalized.");
+
+            var result = _dropStore.CompleteSession(req.SessionId, req.FileId, req.EncryptedKey, req.MetaJson ?? string.Empty);
+            return result switch
+            {
+                CompleteSessionResult.Ok => new OkResult(),
+                CompleteSessionResult.NotFound => NotFound("Session not found or expired."),
+                CompleteSessionResult.AlreadyCompleted => StatusCode(StatusCodes.Status409Conflict, "Session already completed."),
+                _ => StatusCode(StatusCodes.Status500InternalServerError)
+            };
+        }
+
+        private static bool IsJsonObject(string json)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                return doc.RootElement.ValueKind == JsonValueKind.Object;
+            }
+            catch (JsonException)
+            {
+                return false;
+            }
         }
     }
 }

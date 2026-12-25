@@ -6,7 +6,7 @@
     window.currentMode = 'file';
     let privateKeyObj = null;
 
-    const { CHUNK_SIZE, toBase64, fromBase64, deriveIv, deriveKeyFromPassword } = CryptoUtils;
+    const { CHUNK_SIZE, DEFAULT_PBKDF2_ITERATIONS, toBase64, fromBase64, deriveIv, deriveKeyFromPassword } = CryptoUtils;
 
     // switchTab из ui-utils не знает про currentMode — оборачиваем его
     const baseSwitchTab = window.switchTab;
@@ -23,7 +23,7 @@
         try {
             const keyPair = await window.crypto.subtle.generateKey(
                 { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
-                true, ['encrypt', 'decrypt']
+                false, ['encrypt', 'decrypt']
             );
             privateKeyObj = keyPair.privateKey;
             const pubJwk = await window.crypto.subtle.exportKey('jwk', keyPair.publicKey);
@@ -39,7 +39,7 @@
 
             if (!resp.ok) throw new Error('Ошибка безопасности');
 
-            const { id } = await resp.json();
+            const { id, creatorToken } = await resp.json();
             document.getElementById('creator-step-1').classList.add('hidden');
             document.getElementById('creator-step-2').classList.remove('hidden');
             const link = `${window.location.origin}/request/${id}`;
@@ -50,7 +50,7 @@
                 colorDark: '#000000', colorLight: '#ffffff', correctLevel: QRCode.CorrectLevel.M
             });
 
-            pollStatus(id);
+            pollStatus(id, creatorToken);
         } catch (e) {
             alert('Ошибка: ' + e.message);
             btn.disabled = false;
@@ -62,10 +62,13 @@
         showCaptcha(executeActualCreate);
     }
 
-    async function pollStatus(sessionId) {
+    async function pollStatus(sessionId, creatorToken) {
         const interval = setInterval(async () => {
             try {
-                const resp = await fetch(`?handler=Check&id=${sessionId}`);
+                const resp = await fetch(`?handler=Check&id=${encodeURIComponent(sessionId)}`, {
+                    headers: { 'X-Creator-Token': creatorToken },
+                    cache: 'no-store'
+                });
                 if (resp.status === 200) { clearInterval(interval); const data = await resp.json(); finishReceive(data); }
                 else if (resp.status === 404) { clearInterval(interval); alert('СЕССИЯ ИСТЕКЛА'); location.reload(); }
             } catch (e) { console.error(e); }
@@ -140,7 +143,7 @@
                 const outerKey = await window.crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
                 const salt = window.crypto.getRandomValues(new Uint8Array(16));
                 passwordSalt = toBase64(salt);
-                const passKey = await deriveKeyFromPassword(password, salt);
+                const passKey = await deriveKeyFromPassword(password, salt, DEFAULT_PBKDF2_ITERATIONS);
                 const rawFileKey = await window.crypto.subtle.exportKey('raw', fileKey);
                 const innerIv = window.crypto.getRandomValues(new Uint8Array(12));
                 const innerEnc = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv: innerIv }, passKey, rawFileKey);
@@ -156,7 +159,11 @@
                 keyToTransport = await window.crypto.subtle.exportKey('raw', fileKey);
             }
 
-            const metaDataString = JSON.stringify({ filename, size: blobToSend.size, iv: toBase64(fileIvBase), type });
+            const metaObj = { filename, size: blobToSend.size, iv: toBase64(fileIvBase), type };
+            if (usePass) {
+                metaObj.kdfIterations = DEFAULT_PBKDF2_ITERATIONS;
+            }
+            const metaDataString = JSON.stringify(metaObj);
 
             const initResp = await fetch('/?handler=Init', {
                 method: 'POST',
@@ -164,7 +171,7 @@
                 body: JSON.stringify({
                     meta: metaDataString,
                     ttl: 60,
-                    limit: 2,
+                    limit: 1,
                     passwordSalt: passwordSalt,
                     wrappedKey: serverWrappedKey,
                     captchaToken: captchaToken
@@ -180,17 +187,22 @@
                 const chunkBuffer = await chunkBlob.arrayBuffer();
                 const chunkIv = deriveIv(fileIvBase, chunkIndex);
                 const encryptedChunk = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv: chunkIv }, fileKey, chunkBuffer);
-                await fetch(`/?handler=Chunk&id=${fileId}`, { method: 'POST', body: encryptedChunk });
+                const chunkResp = await fetch(`/?handler=Chunk&id=${encodeURIComponent(fileId)}`, { method: 'POST', body: encryptedChunk });
+                if (!chunkResp.ok) throw new Error('ОШИБКА ЗАГРУЗКИ ЧАСТИ');
                 offset += CHUNK_SIZE; chunkIndex++;
                 const p = Math.min(100, Math.round((offset / blobToSend.size) * 100));
                 progressBar.style.width = p + '%'; document.getElementById('progressText').innerText = p + '%';
             }
+
+            const finalizeResp = await fetch(`/?handler=Finalize&id=${encodeURIComponent(fileId)}`, { method: 'POST' });
+            if (!finalizeResp.ok) throw new Error('ОШИБКА ФИНАЛИЗАЦИИ ЗАГРУЗКИ');
+
             const receiverPubJson = document.getElementById('receiverPub').value;
             const rsaPubKey = await window.crypto.subtle.importKey('jwk', JSON.parse(receiverPubJson), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt']);
             const encryptedTransportKey = await window.crypto.subtle.encrypt({ name: 'RSA-OAEP' }, rsaPubKey, keyToTransport);
 
             const sessionId = document.getElementById('sessionId').value;
-            await fetch('?handler=CompleteSession', {
+            const completeResp = await fetch('?handler=CompleteSession', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -200,6 +212,7 @@
                     metaJson: metaDataString
                 })
             });
+            if (!completeResp.ok) throw new Error('ОШИБКА ЗАВЕРШЕНИЯ СЕССИИ');
 
             document.getElementById('sender-ui').classList.add('hidden');
             document.getElementById('sender-success').classList.remove('hidden');

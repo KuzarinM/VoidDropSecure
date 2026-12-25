@@ -3,6 +3,8 @@ window.CryptoUtils = (function () {
     'use strict';
 
     const CHUNK_SIZE = 4 * 1024 * 1024; // 4 МБ на чанк
+    const DEFAULT_PBKDF2_ITERATIONS = 600000;
+    const LEGACY_PBKDF2_ITERATIONS = 100000;
 
     function toBase64(u8) {
         return btoa(String.fromCharCode.apply(null, u8));
@@ -21,12 +23,12 @@ window.CryptoUtils = (function () {
         return iv;
     }
 
-    // Вывод ключа AES-GCM из пароля через PBKDF2 (100k итераций, SHA-256)
-    async function deriveKeyFromPassword(password, salt) {
+    // Вывод ключа AES-GCM из пароля через PBKDF2 (по умолчанию 600k итераций, SHA-256)
+    async function deriveKeyFromPassword(password, salt, iterations = DEFAULT_PBKDF2_ITERATIONS) {
         const enc = new TextEncoder();
         const keyMaterial = await window.crypto.subtle.importKey('raw', enc.encode(password), { name: 'PBKDF2' }, false, ['deriveKey']);
         return await window.crypto.subtle.deriveKey(
-            { name: 'PBKDF2', salt: salt, iterations: 100000, hash: 'SHA-256' },
+            { name: 'PBKDF2', salt: salt, iterations: iterations, hash: 'SHA-256' },
             keyMaterial,
             { name: 'AES-GCM', length: 256 },
             false,
@@ -34,5 +36,13 @@ window.CryptoUtils = (function () {
         );
     }
 
-    return { CHUNK_SIZE, toBase64, fromBase64, deriveIv, deriveKeyFromPassword };
+    return {
+        CHUNK_SIZE,
+        DEFAULT_PBKDF2_ITERATIONS,
+        LEGACY_PBKDF2_ITERATIONS,
+        toBase64,
+        fromBase64,
+        deriveIv,
+        deriveKeyFromPassword
+    };
 })();

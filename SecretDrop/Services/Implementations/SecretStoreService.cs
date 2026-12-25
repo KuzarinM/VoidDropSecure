@@ -21,8 +21,10 @@ namespace SecretDrop.Services.Implementations
         /// <inheritdoc />
         public Task<string> SaveSecretAsync(string encryptedData, TimeSpan ttl)
         {
-            var id = Guid.NewGuid().ToString("N"); // Генерируем ID
-            _cache.Set(id, encryptedData, ttl);    // Сохраняем с таймером жизни
+            var id = Guid.NewGuid().ToString("N");
+            _cache.Set(id, encryptedData, new MemoryCacheEntryOptions()
+                .SetAbsoluteExpiration(ttl)
+                .SetSize(1));
             return Task.FromResult(id);
         }
 

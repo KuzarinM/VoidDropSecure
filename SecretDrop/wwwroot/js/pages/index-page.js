@@ -114,7 +114,7 @@
                 const urlKey = await window.crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
                 const salt = window.crypto.getRandomValues(new Uint8Array(16));
                 passwordSalt = CryptoUtils.toBase64(salt);
-                const passKey = await CryptoUtils.deriveKeyFromPassword(password, salt);
+                const passKey = await CryptoUtils.deriveKeyFromPassword(password, salt, CryptoUtils.DEFAULT_PBKDF2_ITERATIONS);
                 const rawFileKey = await window.crypto.subtle.exportKey('raw', fileKey);
                 const innerIv = window.crypto.getRandomValues(new Uint8Array(12));
                 const innerEncrypted = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv: innerIv }, passKey, rawFileKey);
@@ -134,12 +134,16 @@
                 urlHashKey = jwk.k;
             }
 
-            const metaDataString = JSON.stringify({
+            const metaObj = {
                 filename: filename,
                 size: blobToSend.size,
                 iv: CryptoUtils.toBase64(fileIvBase),
                 type: type
-            });
+            };
+            if (usePass) {
+                metaObj.kdfIterations = CryptoUtils.DEFAULT_PBKDF2_ITERATIONS;
+            }
+            const metaDataString = JSON.stringify(metaObj);
 
             // 1. Отправка метаданных
             const initResp = await fetch('?handler=Init', {
@@ -147,8 +151,8 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     meta: metaDataString,
-                    ttl: document.getElementById('ttl').value,
-                    limit: document.getElementById('limit').value,
+                    ttl: parseInt(document.getElementById('ttl').value, 10),
+                    limit: parseInt(document.getElementById('limit').value, 10),
                     passwordSalt: passwordSalt,
                     wrappedKey: wrappedKeyBlob,
                     captchaToken: captchaToken
@@ -170,12 +174,15 @@
                 const chunkBuffer = await chunkBlob.arrayBuffer();
                 const chunkIv = CryptoUtils.deriveIv(fileIvBase, chunkIndex);
                 const encryptedChunk = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv: chunkIv }, fileKey, chunkBuffer);
-                const chunkResp = await fetch(`?handler=Chunk&id=${id}`, { method: 'POST', body: encryptedChunk });
+                const chunkResp = await fetch(`?handler=Chunk&id=${encodeURIComponent(id)}`, { method: 'POST', body: encryptedChunk });
                 if (!chunkResp.ok) throw new Error('ОШИБКА ЗАГРУЗКИ ЧАСТИ');
                 offset += CHUNK_SIZE;
                 chunkIndex++;
                 updateProgress(Math.min(100, Math.round((offset / blobToSend.size) * 100)));
             }
+
+            const finalizeResp = await fetch(`?handler=Finalize&id=${encodeURIComponent(id)}`, { method: 'POST' });
+            if (!finalizeResp.ok) throw new Error('ОШИБКА ФИНАЛИЗАЦИИ ЗАГРУЗКИ');
 
             // 3. Ссылка с ключом в хэше
             const link = `${window.location.origin}/view/${id}#${urlHashKey}`;

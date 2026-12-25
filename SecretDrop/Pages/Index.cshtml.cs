@@ -1,16 +1,13 @@
-using Microsoft.AspNetCore.Http.HttpResults;
+using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.Extensions.Options;
 using SecretDrop.Configurations;
 using SecretDrop.Models;
-using SecretDrop.Services.Implementations;
 using SecretDrop.Services.Interfaces;
 
 namespace SecretDrop.Pages
 {
-    [DisableRequestSizeLimit]
-    [RequestFormLimits(MultipartBodyLengthLimit = long.MaxValue, ValueLengthLimit = int.MaxValue)]
     [IgnoreAntiforgeryToken]
     /// <summary>
     /// Страница загрузки файла-секрета: инициализация загрузки и приём chunks.
@@ -21,9 +18,6 @@ namespace SecretDrop.Pages
         private readonly AppOptions _appOptions;
         private readonly ICaptchaService _captchaService;
 
-        /// <summary>
-        /// Создаёт страницу загрузки с указанными зависимостями.
-        /// </summary>
         public IndexModel(ISecretFileStore store, IOptions<AppOptions> appOptions, ICaptchaService captchaService)
         {
             _store = store;
@@ -31,45 +25,77 @@ namespace SecretDrop.Pages
             _captchaService = captchaService;
         }
 
-        /// <summary>
-        /// Публичный ключ CAPTCHA для виджета на фронтенде.
-        /// </summary>
-        public string PublickKey =>_appOptions.CaptchaSiteKey;
-        /// <summary>
-        /// Включена ли CAPTCHA.
-        /// </summary>
+        public string PublickKey => _appOptions.CaptchaSiteKey;
         public bool IsCaptchaEnabled => _appOptions.UseCaptcha;
 
-        /// <summary>
-        /// Отрисовывает страницу загрузки.
-        /// </summary>
         public void OnGet() { }
 
-        // 1. Старт сессии загрузки
-        /// <summary>
-        /// Обработчик инициализации загрузки: проверяет CAPTCHA и создаёт слот загрузки.
-        /// </summary>
-        /// <returns>JSON <c>{ id }</c> с идентификатором загрузки или 400 при неверной CAPTCHA.</returns>
-        public async Task<IActionResult> OnPostInit([FromBody] InitRequest req)
+        public async Task<IActionResult> OnPostInit([FromBody] InitRequest? req)
         {
-            // Валидация капчи
+            if (req == null)
+                return BadRequest("Invalid request body.");
+
             if (!await _captchaService.VerifyToken(req.CaptchaToken ?? ""))
-            {
                 return BadRequest("Captcha validation failed.");
-            }
+
+            if (req.Ttl < _appOptions.MinTtlMinutes || req.Ttl > _appOptions.MaxTtlMinutes)
+                return BadRequest($"TTL must be between {_appOptions.MinTtlMinutes} and {_appOptions.MaxTtlMinutes} minutes.");
+
+            if (req.Limit < 1 || req.Limit > _appOptions.MaxDownloadLimit)
+                return BadRequest($"Limit must be between 1 and {_appOptions.MaxDownloadLimit}.");
+
+            if (string.IsNullOrWhiteSpace(req.Meta) || req.Meta.Length > _appOptions.MaxMetaLength || !IsJsonObject(req.Meta))
+                return BadRequest("Invalid metadata.");
+
+            if (req.PasswordSalt != null && req.PasswordSalt.Length > 256)
+                return BadRequest("Invalid password salt.");
+
+            if (req.WrappedKey != null && req.WrappedKey.Length > 1024)
+                return BadRequest("Invalid wrapped key.");
+
+            if (!_store.HasStorageCapacity())
+                return StatusCode(StatusCodes.Status507InsufficientStorage, "Storage quota exceeded.");
 
             var id = _store.InitUpload(req.Meta, req.Ttl, req.Limit, req.PasswordSalt, req.WrappedKey);
             return new JsonResult(new { id });
         }
 
-        /// <summary>
-        /// Обработчик добавления куска данных в загружаемый файл.
-        /// </summary>
-        /// <returns>200 OK, если chunk записан.</returns>
         public async Task<IActionResult> OnPostChunkAsync(string id)
         {
-            await _store.AppendDataAsync(id, Request.Body);
-            return new OkResult();
+            if (Request.ContentLength.HasValue && Request.ContentLength.Value > _appOptions.MaxChunkSizeBytes)
+                return StatusCode(StatusCodes.Status413PayloadTooLarge, "Chunk exceeds maximum allowed size.");
+
+            var result = await _store.AppendDataAsync(id, Request.Body, HttpContext.RequestAborted);
+            return result switch
+            {
+                AppendChunkResult.Ok => new OkResult(),
+                AppendChunkResult.InvalidId => BadRequest("Invalid secret id."),
+                AppendChunkResult.NotFound => NotFound("Secret not found or expired."),
+                AppendChunkResult.PayloadTooLarge => StatusCode(StatusCodes.Status413PayloadTooLarge, "Upload size limit exceeded."),
+                AppendChunkResult.StorageFull => StatusCode(StatusCodes.Status507InsufficientStorage, "Storage quota exceeded."),
+                AppendChunkResult.Conflict => StatusCode(StatusCodes.Status409Conflict, "Upload already finalized or busy."),
+                _ => StatusCode(StatusCodes.Status500InternalServerError)
+            };
+        }
+
+        public IActionResult OnPostFinalize(string id)
+        {
+            return _store.FinalizeUpload(id)
+                ? new OkResult()
+                : NotFound("Secret not found or expired.");
+        }
+
+        private static bool IsJsonObject(string json)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                return doc.RootElement.ValueKind == JsonValueKind.Object;
+            }
+            catch (JsonException)
+            {
+                return false;
+            }
         }
     }
 }

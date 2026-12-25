@@ -2,26 +2,33 @@ using SecretDrop.Models;
 
 namespace SecretDrop.Services.Interfaces
 {
-    /// <summary>
-    /// Хранилище сессий "Drop" - временное состояние для передачи файлов
-    /// между создателем и получателем секрета.
-    /// </summary>
+    public enum CompleteSessionResult
+    {
+        Ok,
+        NotFound,
+        AlreadyCompleted
+    }
+
     public interface IDropSessionStore
     {
         /// <summary>
-        /// Создаёт новую сессию и возвращает её ID.
+        /// Создаёт новую сессию и возвращает её ID и секретный токен создателя.
         /// </summary>
-        /// <param name="publicKeyJson">Публичный RSA ключ получателя в виде JSON.</param>
-        string CreateSession(string publicKeyJson);
+        (string Id, string CreatorToken) CreateSession(string publicKeyJson);
 
         /// <summary>
-        /// Получает данные сессии по ID или <c>null</c>, если сессия истекла/не найдена.
+        /// Возвращает данные сессии по ID или <c>null</c>, если сессия не найдена/истекла.
         /// </summary>
         DropSessionData? GetSession(string id);
 
         /// <summary>
-        /// Помечает сессию как завершённую и сохраняет итоговые данные секрета.
+        /// Возвращает снимок сессии только при совпадении <paramref name="creatorToken"/>.
         /// </summary>
-        void CompleteSession(string id, string fileId, string encryptedKey, string metaJson);
+        DropSessionData? GetSessionForCreator(string id, string? creatorToken);
+
+        /// <summary>
+        /// Атомарно помечает сессию завершённой (повторный вызов вернёт <see cref="CompleteSessionResult.AlreadyCompleted"/>).
+        /// </summary>
+        CompleteSessionResult CompleteSession(string id, string fileId, string encryptedKey, string metaJson);
     }
 }

@@ -29,5 +29,10 @@ namespace SecretDrop.Models
         /// Метаданные для JSON (имя, тип).
         /// </summary>
         public string? MetaJson { get; set; }         // Метаданные (имя, тип)
+
+        /// <summary>
+        /// Секретный токен создателя сессии (требуется для опроса статуса Check).
+        /// </summary>
+        public string CreatorToken { get; set; } = string.Empty;
     }
 }
