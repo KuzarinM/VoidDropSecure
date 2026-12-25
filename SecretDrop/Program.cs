@@ -1,54 +1,139 @@
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Http.Features;
 using SecretDrop.Configurations;
 using SecretDrop.Services.Implementations;
 using SecretDrop.Services.Interfaces;
 using SecretDrop.Workers;
+using System.Security.Cryptography;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// 1. Загружаем конфиг
-// (Автоматически подтянет appsettings.json и ENV переменные)
+// 1. Р—Р°РіСЂСѓР¶Р°РµРј РєРѕРЅС„РёРі
 builder.Services.Configure<AppOptions>(
     builder.Configuration.GetSection(AppOptions.Section));
 
-// Получаем конфиг прямо сейчас, чтобы настроить Kestrel
 var appOptions = builder.Configuration
     .GetSection(AppOptions.Section)
     .Get<AppOptions>() ?? new AppOptions();
 
-// 2. Настраиваем лимиты Kestrel из конфига
+// 2. Р›РёРјРёС‚ Kestrel РЅР° СЂР°Р·РјРµСЂ РѕРґРЅРѕРіРѕ HTTP-Р·Р°РїСЂРѕСЃР° (С‡Р°РЅРєР°), Р° РЅРµ РІСЃРµРіРѕ С„Р°Р№Р»Р°
+var singleRequestLimit = Math.Max(appOptions.MaxChunkSizeBytes, 64L * 1024);
 builder.WebHost.ConfigureKestrel(options =>
 {
-    options.Limits.MaxRequestBodySize = appOptions.MaxUploadSizeBytes;
+    options.Limits.MaxRequestBodySize = singleRequestLimit;
 });
 
 builder.Services.Configure<FormOptions>(x =>
 {
-    x.ValueLengthLimit = int.MaxValue;
-    x.MultipartBodyLengthLimit = appOptions.MaxUploadSizeBytes;
+    x.ValueLengthLimit = 1024 * 1024;
+    x.MultipartBodyLengthLimit = singleRequestLimit;
 });
 
-// 3. Регистрация сервисов
+// 3. РћРіСЂР°РЅРёС‡РµРЅРёРµ СЂР°Р·РјРµСЂР° IMemoryCache
+builder.Services.AddMemoryCache(options =>
+{
+    options.SizeLimit = appOptions.MemoryCacheSizeLimit;
+});
+
+// 4. Rate Limiting (РїРѕ IP Рё handler-Сѓ)
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
+    {
+        var ip = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var handler = httpContext.Request.Query["handler"].ToString().ToLowerInvariant();
+        var method = httpContext.Request.Method;
+
+        var (bucket, permitLimit) = (method, handler) switch
+        {
+            ("POST", "init") => ("init", 10),
+            ("POST", "createsession") => ("createsession", 10),
+            ("POST", "completesession") => ("completesession", 20),
+            ("POST", "chunk") => ("chunk", 1000), // РґРѕ ~4 Р“Р‘/РјРёРЅ РїСЂРё С‡Р°РЅРєР°С… РїРѕ 4 РњР‘
+            ("GET", "check") => ("check", 60),    // РїРѕР»Р»РёРЅРі СЂР°Р· РІ 2 СЃРµРє = 30/РјРёРЅ
+            ("GET", "meta") or ("GET", "download") => ("view", 60),
+            ("POST", "finalize") => ("finalize", 30),
+            _ => ("default", 120)
+        };
+
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: $"{ip}:{bucket}",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = permitLimit,
+                Window = TimeSpan.FromMinutes(1),
+                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
+});
+
+// 5. Р РµРіРёСЃС‚СЂР°С†РёСЏ СЃРµСЂРІРёСЃРѕРІ
 builder.Services.AddRazorPages();
 builder.Services.AddSingleton<ISecretFileStore, FileStoreService>();
 builder.Services.AddHostedService<FileCleanupWorker>();
 builder.Services.AddSingleton<IDropSessionStore, DropSessionStore>();
-builder.Services.AddHttpClient<ICaptchaService>();
-builder.Services.AddScoped<ICaptchaService, CaptchaService>();
-builder.Services.AddMemoryCache();
+builder.Services.AddHttpClient<ICaptchaService, CaptchaService>(client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(10);
+});
 
 builder.Services.Configure<RouteOptions>(options =>
 {
-    options.LowercaseUrls = true; // Превращает /View/AbC в /view/abc
-    options.LowercaseQueryStrings = false; // Query string (?a=B) лучше не трогать, там может быть Base64
+    options.LowercaseUrls = true;
+    options.LowercaseQueryStrings = false;
 });
-
 
 var app = builder.Build();
 
+// Р‘Р°Р·РѕРІС‹Рµ Р·Р°РіРѕР»РѕРІРєРё Р±РµР·РѕРїР°СЃРЅРѕСЃС‚Рё РґР»СЏ РІСЃРµС… РѕС‚РІРµС‚РѕРІ (РІРєР»СЋС‡Р°СЏ СЃС‚Р°С‚РёРєСѓ)
+app.Use(async (context, next) =>
+{
+    var nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
+    context.Items["csp-nonce"] = nonce;
+
+    var isStreamSaverMitm = context.Request.Path.Equals("/streamsaver/mitm.html", StringComparison.OrdinalIgnoreCase);
+
+    var headers = context.Response.Headers;
+    headers["X-Content-Type-Options"] = "nosniff";
+    headers["X-Frame-Options"] = isStreamSaverMitm ? "SAMEORIGIN" : "DENY";
+    headers["Referrer-Policy"] = "no-referrer";
+    headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+
+    var frameAncestors = isStreamSaverMitm ? "'self'" : "'none'";
+
+    headers["Content-Security-Policy"] =
+        "default-src 'self'; " +
+        "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://challenges.cloudflare.com; " +
+        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; " +
+        "font-src 'self' https://cdn.jsdelivr.net https://fonts.gstatic.com data:; " +
+        "img-src 'self' data: blob:; " +
+        "connect-src 'self' https://challenges.cloudflare.com; " +
+        "frame-src 'self' https://challenges.cloudflare.com; " +
+        "worker-src 'self'; " +
+        "object-src 'none'; " +
+        "base-uri 'self'; " +
+        $"frame-ancestors {frameAncestors}; " +
+        "form-action 'self';";
+
+    await next();
+});
 
 app.UseStaticFiles();
-app.UseRouting();
-app.MapRazorPages();
 
+// Р—Р°РїСЂРµС‰Р°РµРј РєСЌС€РёСЂРѕРІР°РЅРёРµ РґРёРЅР°РјРёС‡РµСЃРєРёС… СЃС‚СЂР°РЅРёС† Рё РІСЃРµС… API-С…РµРЅРґР»РµСЂРѕРІ (?handler=...)
+// (СЃС‚Р°С‚РёРєР° РѕР±СЂР°Р±Р°С‚С‹РІР°РµС‚СЃСЏ РІС‹С€Рµ Рё РїСЂРѕРґРѕР»Р¶Р°РµС‚ РЅРѕСЂРјР°Р»СЊРЅРѕ РєСЌС€РёСЂРѕРІР°С‚СЊСЃСЏ СЃ asp-append-version)
+app.Use(async (context, next) =>
+{
+    var headers = context.Response.Headers;
+    headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+    headers["Pragma"] = "no-cache";
+    await next();
+});
+
+app.UseRouting();
+app.UseRateLimiter();
+app.MapRazorPages();
 app.Run();

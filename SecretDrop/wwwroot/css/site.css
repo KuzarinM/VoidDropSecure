@@ -1,42 +1,37 @@
-/* Импортируем шрифты, используемые в референсе */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600&family=JetBrains+Mono:wght@400;700&display=swap');
+/* Р‘Р°Р·РѕРІС‹Рµ СЃС‚РёР»Рё РїСЂРёР»РѕР¶РµРЅРёСЏ (С‚С‘РјРЅР°СЏ С‚РµРјР°, СЃРєСЂРѕР»Р»Р±Р°СЂ, Р°РЅРёРјР°С†РёРё). */
 
 body {
-    /* Глубокий черный фон (Zinc-950 аналог) */
     background-color: #09090b;
-    color: #f4f4f5; /* Zinc-100 */
-    font-family: 'Inter', sans-serif;
-    /* Техно-сетка на фоне из style.css Vue проекта */
+    color: #e4e4e7;
     background-image: linear-gradient(rgba(16, 185, 129, 0.03) 1px, transparent 1px), linear-gradient(90deg, rgba(16, 185, 129, 0.03) 1px, transparent 1px);
     background-size: 40px 40px;
     min-height: 100vh;
 }
 
-/* Цвет выделения текста */
 ::selection {
-    background-color: rgba(16, 185, 129, 0.3); /* emerald-500/30 */
-    color: #a7f3d0; /* emerald-200 */
+    background-color: rgba(16, 185, 129, 0.2);
+    color: #6ee7b7;
 }
 
-/* Стили для скроллбара */
 ::-webkit-scrollbar {
-    width: 8px;
+    width: 6px;
+    height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-    background: #18181b;
+    background: #09090b;
 }
 
 ::-webkit-scrollbar-thumb {
     background: #27272a;
-    border-radius: 4px;
+    border-radius: 3px;
 }
 
-    ::-webkit-scrollbar-thumb:hover {
-        background: #10b981;
-    }
+::-webkit-scrollbar-thumb:hover {
+    background: #10b981;
+}
 
-/* Утилиты для анимаций, если Tailwind CDN их не подхватит */
+/* РџР»Р°РІРЅРѕРµ РїРѕСЏРІР»РµРЅРёРµ РєРѕРЅС‚РµРЅС‚Р° (fallback РґР»СЏ Tailwind CDN) */
 .animate-fade-in {
     animation: fadeIn 0.5s ease-out forwards;
 }
@@ -51,4 +46,28 @@ body {
         opacity: 1;
         transform: translateY(0);
     }
+}
+
+/* РђРєС‚РёРІРЅР°СЏ РІРєР»Р°РґРєР° (Р¤РђР™Р› / РўР•РљРЎРў / Р¤РћРўРћ) */
+.active-tab {
+    background-color: #27272a !important;
+    color: #34d399 !important;
+    border: 1px solid #3f3f46 !important;
+    box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+}
+
+/* РџРѕРґСЃРІРµС‚РєР° drag & drop Р·РѕРЅС‹ РїСЂРё РЅР°РІРµРґРµРЅРёРё С„Р°Р№Р»Р° */
+.dragover {
+    border-color: #10b981 !important;
+    background-color: rgba(16, 185, 129, 0.1) !important;
+}
+
+.border {
+    border-color: transparent !important;
+}
+
+/* Р‘РµРіСѓС‰Р°СЏ РїРѕР»РѕСЃРєР° Р·Р°РіСЂСѓР·РєРё РЅР° СЃС‚СЂР°РЅРёС†Рµ Request */
+@keyframes loading {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(300%); }
 }

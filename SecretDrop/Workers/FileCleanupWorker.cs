@@ -1,15 +1,22 @@
-﻿using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Options;
 using SecretDrop.Configurations;
 using SecretDrop.Services.Interfaces;
 
 namespace SecretDrop.Workers
 {
+    /// <summary>
+    /// Фоновый сервис, который периодически сканирует хранилище файлов
+    /// и "сжигает" просроченные секреты.
+    /// </summary>
     public class FileCleanupWorker : BackgroundService
     {
         private readonly ISecretFileStore _store;
         private readonly AppOptions _options;
         private readonly ILogger<FileCleanupWorker> _logger;
 
+        /// <summary>
+        /// Принимает зависимости и настройки очистителя.
+        /// </summary>
         public FileCleanupWorker(ISecretFileStore store, IOptions<AppOptions> options, ILogger<FileCleanupWorker> logger)
         {
             _store = store;
@@ -17,6 +24,9 @@ namespace SecretDrop.Workers
             _logger = logger;
         }
 
+        /// <summary>
+        /// Запускает цикл очистки: раз в интервал удаляет просроченные файлы.
+        /// </summary>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             _logger.LogInformation("🧹 Cleanup Service started. Interval: {min} min", _options.CleanupIntervalMinutes);

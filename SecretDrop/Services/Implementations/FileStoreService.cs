@@ -1,134 +1,307 @@
-﻿using Microsoft.Extensions.Options;
+using System.Buffers;
+using System.Text.Json;
+using Microsoft.Extensions.Options;
 using SecretDrop.Configurations;
 using SecretDrop.Models;
 using SecretDrop.Services.Interfaces;
-using System.Text.Json;
 
 namespace SecretDrop.Services.Implementations
 {
     public class FileStoreService : ISecretFileStore
     {
         private readonly string _storagePath;
-        private readonly object _ioLock = new(); // Простой лок для синхронизации записи JSON
+        private readonly string _storageRootWithSeparator;
+        private readonly AppOptions _options;
+        private readonly object _ioLock = new();
+        private readonly HashSet<string> _activeUploads = new(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly StringComparison PathComparison =
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
         public FileStoreService(IOptions<AppOptions> options)
         {
-            _storagePath = options.Value.StoragePath;
+            _options = options.Value;
+            _storagePath = Path.GetFullPath(_options.StoragePath);
+            _storageRootWithSeparator = _storagePath.EndsWith(Path.DirectorySeparatorChar)
+                ? _storagePath
+                : _storagePath + Path.DirectorySeparatorChar;
+
             if (!Directory.Exists(_storagePath)) Directory.CreateDirectory(_storagePath);
         }
 
-        private string GetMetaPath(string id) => Path.Combine(_storagePath, id + ".json");
-        private string GetDataPath(string id) => Path.Combine(_storagePath, id + ".dat");
+        private static bool IsValidId(string? id) =>
+            !string.IsNullOrEmpty(id) && Guid.TryParseExact(id, "N", out _);
+
+        private string GetSafePath(string id, string extension)
+        {
+            if (!IsValidId(id))
+                throw new ArgumentException("Invalid secret id.", nameof(id));
+
+            var fullPath = Path.GetFullPath(Path.Combine(_storagePath, id + extension));
+            if (!fullPath.StartsWith(_storageRootWithSeparator, PathComparison))
+                throw new UnauthorizedAccessException("Path traversal detected.");
+
+            return fullPath;
+        }
+
+        private static void WriteFileAtomic(string targetPath, byte[] data)
+        {
+            var tmpPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllBytes(tmpPath, data);
+                File.Move(tmpPath, targetPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                throw;
+            }
+        }
+
+        private long GetMaxEncryptedFileSize()
+        {
+            const long clientChunkSize = 4L * 1024 * 1024;
+            const long gcmTagSize = 16L;
+
+            long maxRaw = _options.MaxUploadSizeBytes;
+            if (maxRaw <= 0) return 0;
+
+            long chunks = (maxRaw + clientChunkSize - 1) / clientChunkSize;
+            long overhead = Math.Max(1, chunks) * gcmTagSize;
+
+            return maxRaw > long.MaxValue - overhead ? long.MaxValue : maxRaw + overhead;
+        }
+
+        private long GetStorageUsageBytes()
+        {
+            long total = 0;
+            foreach (var file in Directory.EnumerateFiles(_storagePath, "*.dat"))
+            {
+                try { total += new FileInfo(file).Length; }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return total;
+        }
+
+        public bool HasStorageCapacity()
+        {
+            if (_options.MaxStorageSizeBytes <= 0) return true;
+            return GetStorageUsageBytes() < _options.MaxStorageSizeBytes;
+        }
 
         public string InitUpload(string metadataJson, int ttlMinutes, int downloadLimit, string? pwdSalt, string? wrappedKey)
         {
             var id = Guid.NewGuid().ToString("N");
-
             var meta = new SecretMetadata
             {
                 MetaJson = metadataJson,
                 ExpiresAt = DateTime.UtcNow.AddMinutes(ttlMinutes),
                 MaxDownloads = downloadLimit,
                 CurrentDownloads = 0,
-
-                // Сохраняем параметры парольной защиты
                 HasPassword = !string.IsNullOrEmpty(wrappedKey),
                 PasswordSalt = pwdSalt,
-                WrappedKey = wrappedKey
+                WrappedKey = wrappedKey,
+                IsReady = false
             };
 
-            // 1. Сохраняем .json на диск
             var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(meta);
-            File.WriteAllBytes(GetMetaPath(id), jsonBytes);
-            File.Create(GetDataPath(id)).Close();
+            var metaPath = GetSafePath(id, ".json");
+            var dataPath = GetSafePath(id, ".dat");
+
+            lock (_ioLock)
+            {
+                File.Create(dataPath).Close();
+                WriteFileAtomic(metaPath, jsonBytes);
+            }
 
             return id;
         }
 
-        public async Task AppendDataAsync(string id, Stream dataStream)
+        public async Task<AppendChunkResult> AppendDataAsync(string id, Stream dataStream, CancellationToken cancellationToken = default)
         {
-            var path = GetDataPath(id);
-            // Если метаданных нет - значит файла нет или он удален
-            if (!File.Exists(GetMetaPath(id))) throw new FileNotFoundException("Secret not found or expired");
+            if (!IsValidId(id)) return AppendChunkResult.InvalidId;
 
-            // Дописываем в .dat
-            using var fs = new FileStream(path, FileMode.Append, FileAccess.Write);
-            await dataStream.CopyToAsync(fs);
+            var metaPath = GetSafePath(id, ".json");
+            var dataPath = GetSafePath(id, ".dat");
+
+            lock (_ioLock)
+            {
+                if (!File.Exists(metaPath) || !File.Exists(dataPath))
+                    return AppendChunkResult.NotFound;
+
+                SecretMetadata? meta;
+                try
+                {
+                    meta = JsonSerializer.Deserialize<SecretMetadata>(File.ReadAllText(metaPath));
+                }
+                catch
+                {
+                    return AppendChunkResult.NotFound;
+                }
+
+                if (meta == null || DateTime.UtcNow > meta.ExpiresAt)
+                    return AppendChunkResult.NotFound;
+
+                if (meta.IsReady || !_activeUploads.Add(id))
+                    return AppendChunkResult.Conflict;
+            }
+
+            try
+            {
+                var maxChunkSize = _options.MaxChunkSizeBytes;
+                var maxEncryptedFileSize = GetMaxEncryptedFileSize();
+                var maxStorageSize = _options.MaxStorageSizeBytes;
+                var currentStorageUsage = maxStorageSize > 0 ? GetStorageUsageBytes() : 0;
+
+                using var fs = new FileStream(dataPath, FileMode.Append, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                long currentFileLength = fs.Length;
+
+                var buffer = ArrayPool<byte>.Shared.Rent(81920);
+                long chunkBytesWritten = 0;
+                try
+                {
+                    while (true)
+                    {
+                        int bytesRead = await dataStream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken);
+                        if (bytesRead == 0) break;
+
+                        chunkBytesWritten += bytesRead;
+                        if (chunkBytesWritten > maxChunkSize ||
+                            currentFileLength + chunkBytesWritten > maxEncryptedFileSize)
+                        {
+                            return AppendChunkResult.PayloadTooLarge;
+                        }
+
+                        if (maxStorageSize > 0 && currentStorageUsage + chunkBytesWritten > maxStorageSize)
+                        {
+                            return AppendChunkResult.StorageFull;
+                        }
+
+                        await fs.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+
+                return AppendChunkResult.Ok;
+            }
+            finally
+            {
+                lock (_ioLock)
+                {
+                    _activeUploads.Remove(id);
+                }
+            }
+        }
+
+        public bool FinalizeUpload(string id)
+        {
+            if (!IsValidId(id)) return false;
+
+            var metaPath = GetSafePath(id, ".json");
+            var dataPath = GetSafePath(id, ".dat");
+
+            lock (_ioLock)
+            {
+                if (_activeUploads.Contains(id)) return false;
+                if (!File.Exists(metaPath) || !File.Exists(dataPath)) return false;
+
+                SecretMetadata? meta;
+                try
+                {
+                    meta = JsonSerializer.Deserialize<SecretMetadata>(File.ReadAllText(metaPath));
+                }
+                catch
+                {
+                    return false;
+                }
+
+                if (meta == null || DateTime.UtcNow > meta.ExpiresAt) return false;
+                if (meta.IsReady) return true;
+
+                meta.IsReady = true;
+                var updatedJson = JsonSerializer.SerializeToUtf8Bytes(meta);
+                WriteFileAtomic(metaPath, updatedJson);
+                return true;
+            }
         }
 
         public SecretMetadata? GetMeta(string id)
         {
-            var metaPath = GetMetaPath(id);
-            if (!File.Exists(metaPath)) return null;
+            if (!IsValidId(id)) return null;
 
-            try
+            var metaPath = GetSafePath(id, ".json");
+
+            lock (_ioLock)
             {
-                var json = File.ReadAllText(metaPath);
-                var meta = JsonSerializer.Deserialize<SecretMetadata>(json);
+                if (!File.Exists(metaPath)) return null;
 
-                // Проверка срока годности
-                if (meta == null || DateTime.UtcNow > meta.ExpiresAt)
+                try
                 {
-                    // Можно лениво удалить прямо сейчас, но оставим воркеру
+                    var meta = JsonSerializer.Deserialize<SecretMetadata>(File.ReadAllText(metaPath));
+                    if (meta == null || !meta.IsReady || DateTime.UtcNow > meta.ExpiresAt)
+                        return null;
+
+                    return meta;
+                }
+                catch
+                {
                     return null;
                 }
-                return meta;
-            }
-            catch
-            {
-                return null; // Ошибка чтения JSON (битый файл)
             }
         }
 
         public FileStream? GetFileStream(string id)
         {
-            var metaPath = GetMetaPath(id);
-            var dataPath = GetDataPath(id);
+            if (!IsValidId(id)) return null;
 
-            // Блокируем, чтобы два юзера одновременно не скачали последний раз
+            var metaPath = GetSafePath(id, ".json");
+            var dataPath = GetSafePath(id, ".dat");
+
             lock (_ioLock)
             {
-                if (!File.Exists(metaPath)) return null;
+                if (!File.Exists(metaPath) || !File.Exists(dataPath)) return null;
 
                 SecretMetadata? meta;
                 try
                 {
-                    var json = File.ReadAllText(metaPath);
-                    meta = JsonSerializer.Deserialize<SecretMetadata>(json);
+                    meta = JsonSerializer.Deserialize<SecretMetadata>(File.ReadAllText(metaPath));
                 }
                 catch { return null; }
 
-                if (meta == null || DateTime.UtcNow > meta.ExpiresAt) return null;
+                if (meta == null || !meta.IsReady || DateTime.UtcNow > meta.ExpiresAt)
+                    return null;
 
-                // Логика счетчика
                 meta.CurrentDownloads++;
+                bool shouldBurn = meta.CurrentDownloads >= meta.MaxDownloads;
 
-                bool shouldBurn = false;
-                if (meta.CurrentDownloads >= meta.MaxDownloads)
+                if (shouldBurn)
                 {
-                    shouldBurn = true;
-                    // Удаляем .json (метаданные) СРАЗУ.
-                    // Больше никто не сможет получить информацию о файле (GetMeta вернет 404).
-                    // Сам .dat файл еще нужен для текущего скачивания.
                     File.Delete(metaPath);
                 }
                 else
                 {
-                    // Обновляем счетчик в JSON файле
                     var updatedJson = JsonSerializer.SerializeToUtf8Bytes(meta);
-                    File.WriteAllBytes(metaPath, updatedJson);
+                    WriteFileAtomic(metaPath, updatedJson);
                 }
-
-                if (!File.Exists(dataPath)) return null;
 
                 var fileOptions = FileOptions.Asynchronous | FileOptions.SequentialScan;
                 if (shouldBurn)
                 {
-                    // Механизм самоуничтожения .dat файла после закрытия потока
                     fileOptions |= FileOptions.DeleteOnClose;
                 }
 
-                return new FileStream(dataPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, fileOptions);
+                return new FileStream(
+                    dataPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read | FileShare.Delete,
+                    4096,
+                    fileOptions);
             }
         }
 
@@ -137,58 +310,56 @@ namespace SecretDrop.Services.Implementations
             int count = 0;
             var now = DateTime.UtcNow;
 
-            // Ищем все .json файлы в папке
-            var metaFiles = Directory.GetFiles(_storagePath, "*.json");
-
-            foreach (var metaFile in metaFiles)
+            lock (_ioLock)
             {
-                try
+                foreach (var metaFile in Directory.GetFiles(_storagePath, "*.json"))
                 {
-                    // Читаем только expiry дату, чтобы не грузить лишнее
-                    // Но проще прочитать весь json, он маленький
-                    var json = File.ReadAllText(metaFile);
-                    var meta = JsonSerializer.Deserialize<SecretMetadata>(json);
+                    var id = Path.GetFileNameWithoutExtension(metaFile);
+                    if (!IsValidId(id) || _activeUploads.Contains(id)) continue;
 
-                    if (meta != null && now > meta.ExpiresAt)
+                    try
                     {
-                        // Удаляем JSON
-                        File.Delete(metaFile);
-
-                        // Удаляем DAT (если есть)
-                        // metaFile = ".../abc.json" -> id = "abc"
-                        var id = Path.GetFileNameWithoutExtension(metaFile);
-                        var dataPath = Path.Combine(_storagePath, id + ".dat");
-                        if (File.Exists(dataPath))
+                        var meta = JsonSerializer.Deserialize<SecretMetadata>(File.ReadAllText(metaFile));
+                        if (meta != null && now > meta.ExpiresAt)
                         {
-                            File.Delete(dataPath);
+                            File.Delete(metaFile);
+                            var dataPath = GetSafePath(id, ".dat");
+                            if (File.Exists(dataPath)) File.Delete(dataPath);
+                            count++;
                         }
-                        count++;
                     }
+                    catch (JsonException)
+                    {
+                        // Удаляем действительно битый JSON, только если он не свежий
+                        if (File.GetLastWriteTimeUtc(metaFile) < now.AddMinutes(-5))
+                        {
+                            try { File.Delete(metaFile); } catch { }
+                        }
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
                 }
-                catch
-                {
-                    // Если JSON битый - удаляем его как мусор
-                    try { File.Delete(metaFile); } catch { }
-                }
-            }
 
-            // Дополнительная зачистка: удаление "сиротских" .dat файлов, у которых нет .json
-            // (Например, сервер упал ровно посередине удаления)
-            var dataFiles = Directory.GetFiles(_storagePath, "*.dat");
-            foreach (var dataFile in dataFiles)
-            {
-                var id = Path.GetFileNameWithoutExtension(dataFile);
-                var metaPath = Path.Combine(_storagePath, id + ".json");
-                if (!File.Exists(metaPath))
+                foreach (var dataFile in Directory.GetFiles(_storagePath, "*.dat"))
                 {
-                    // Файл данных есть, а меты нет -> Мусор.
-                    // Но осторожно! Вдруг мы прямо сейчас пишем этот файл (Upload)?
-                    // Проверим время создания/модификации. Если старый (> 1 часа) и без меты - удаляем.
-                    var info = new FileInfo(dataFile);
-                    if (info.LastWriteTimeUtc < DateTime.UtcNow.AddHours(-1))
+                    var id = Path.GetFileNameWithoutExtension(dataFile);
+                    if (!IsValidId(id) || _activeUploads.Contains(id)) continue;
+
+                    var metaPath = GetSafePath(id, ".json");
+                    if (!File.Exists(metaPath) && File.GetLastWriteTimeUtc(dataFile) < now.AddHours(-1))
                     {
                         try { File.Delete(dataFile); } catch { }
                     }
+                }
+
+                foreach (var tmpFile in Directory.GetFiles(_storagePath, "*.tmp"))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(tmpFile) < now.AddHours(-1))
+                            File.Delete(tmpFile);
+                    }
+                    catch { }
                 }
             }
 

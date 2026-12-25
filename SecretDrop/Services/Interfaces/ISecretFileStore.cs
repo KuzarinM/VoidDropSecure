@@ -1,23 +1,55 @@
-﻿using SecretDrop.Models;
+using SecretDrop.Models;
 
 namespace SecretDrop.Services.Interfaces
 {
+    public enum AppendChunkResult
+    {
+        Ok,
+        InvalidId,
+        NotFound,
+        Conflict,
+        PayloadTooLarge,
+        StorageFull
+    }
+
+    /// <summary>
+    /// Файловое хранилище секретов: метаданные (.json) и данные (.dat) на диске.
+    /// </summary>
     public interface ISecretFileStore
     {
-        // Инициализация загрузки
+        /// <summary>
+        /// Проверяет, не исчерпана ли общая квота хранилища.
+        /// </summary>
+        bool HasStorageCapacity();
+
+        /// <summary>
+        /// Инициализация загрузки.
+        /// </summary>
         string InitUpload(string metadataJson, int ttlMinutes, int downloadLimit, string? pwdSalt, string? wrappedKey);
 
-        // Добавление куска данных
-        Task AppendDataAsync(string id, Stream dataStream);
+        /// <summary>
+        /// Добавление куска данных с контролем лимитов размера.
+        /// </summary>
+        Task<AppendChunkResult> AppendDataAsync(string id, Stream dataStream, CancellationToken cancellationToken = default);
 
-        // Получение метаданных (только чтение, счетчик НЕ меняется)
-        // Используется, чтобы JS мог получить IV и имя файла перед скачиванием
+        /// <summary>
+        /// Получение метаданных (только чтение, счетчик НЕ меняется).
+        /// </summary>
         SecretMetadata? GetMeta(string id);
 
-        // Получение файла (Здесь происходит увеличение счетчика и удаление при лимите)
+        /// <summary>
+        /// Получение файла (увеличение счетчика и удаление при лимите).
+        /// </summary>
         FileStream? GetFileStream(string id);
 
-        // Очистка устаревших файлов (для фонового процесса)
+        /// <summary>
+        /// Очистка устаревших файлов (для фонового процесса).
+        /// </summary>
         int DeleteExpired();
+
+        /// <summary>
+        /// Помечает загрузку завершённой, после чего секрет становится доступен для скачивания.
+        /// </summary>
+        bool FinalizeUpload(string id);
     }
 }
